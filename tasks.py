@@ -4,7 +4,9 @@ import platform
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
+import time
 
 samples_list = [
                 'Annotations/Annotations/',
@@ -265,6 +267,24 @@ def remove_last_path_entry():
     os.environ["PATH"] = new_path
 
 
+# Lines a sample prints when it gives up without doing its work but still
+# exits 0. They are friendly for customers, but in CI they mean the package
+# is broken: a Forms sample whose plug-ins did not load tests nothing.
+skipped_work_messages = (
+    'Forms Plugins were not properly loaded!',
+)
+
+
+def describe_exit(returncode):
+    """Names the signal when a process was killed by one (negative code on POSIX)."""
+    if returncode < 0:
+        try:
+            return f'killed by {signal.Signals(-returncode).name}'
+        except ValueError:
+            return f'killed by signal {-returncode}'
+    return f'exit code {returncode}'
+
+
 def execute_java_sample(target_dir, sample_name, full_path, apdfl_key):
     command = [
         'java',
@@ -272,19 +292,38 @@ def execute_java_sample(target_dir, sample_name, full_path, apdfl_key):
         '-jar',
         f'target/{sample_name}-1.0-SNAPSHOT-jar-with-dependencies.jar'
     ]
+    started = time.time()
     process = subprocess.Popen(command, shell=False, cwd=full_path,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE)
     process.stdin.write(apdfl_key.encode() + b'\n')
     process.stdin.flush()
     stdout, stderr = process.communicate()
+    out = stdout.decode(errors='ignore')
+    err = stderr.decode(errors='ignore')
 
-    if process.returncode == 0:
+    skipped = [m for m in skipped_work_messages if m in out or m in err]
+
+    if process.returncode == 0 and not skipped:
         print(f"{sample_name} sample ran successfully.")
-        print(stdout.decode(errors='ignore'))
-    else:
-        print(stderr.decode())
-        raise RuntimeError(f"{sample_name} sample failed to run.")
+        print(out)
+        return
+
+    # Print both streams: the JVM writes its fatal error report for a native
+    # crash to stdout, so stderr alone can be empty.
+    print(f"{sample_name} sample failed: {describe_exit(process.returncode)}")
+    for msg in skipped:
+        print(f"{sample_name} printed {msg!r} -- it did not do its work.")
+    print(f"----- {sample_name} stdout -----")
+    print(out)
+    print(f"----- {sample_name} stderr -----")
+    print(err)
+    # The JVM also leaves its crash report in the sample's directory.
+    for report in sorted(pathlib.Path(full_path).glob('hs_err_pid*.log')):
+        if report.stat().st_mtime >= started:
+            print(f"----- {report} -----")
+            print(report.read_text(errors='ignore'))
+    raise RuntimeError(f"{sample_name} sample failed to run.")
 
 
 @task(help={'pkg_source': f'Packages the samples were built against: {" or ".join(package_sources)}'})
